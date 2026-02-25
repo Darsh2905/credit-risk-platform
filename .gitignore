@@ -1,0 +1,13 @@
+(venv) darshsharma@Darshs-MacBook-Pro credit-risk-platform % venv/
+__pycache__/
+*.pyc
+data/*.csv
+data/*.db
+*.joblib
+.env
+.DS_Store
+notebooks/.ipynb_checkpoints/
+zsh: permission denied: venv/
+zsh: no such file or directory: __pycache__/
+zsh: no matches found: *.pyc
+(venv) darshsharma@Darshs-MacBook-Pro credit-risk-platform % 
