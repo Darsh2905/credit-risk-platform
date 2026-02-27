@@ -69,8 +69,8 @@ def generate_borrower_features(n: int) -> pd.DataFrame:
         size=n,
         p=[0.40, 0.45, 0.15]
     )
+
     # --- Time Dimension for Out-of-Time validation ---
-    # Loans originated over 3 years: 2021-01 to 2023-12
     start_date = pd.Timestamp('2021-01-01')
     end_date = pd.Timestamp('2023-12-31')
     days_range = (end_date - start_date).days
@@ -79,12 +79,10 @@ def generate_borrower_features(n: int) -> pd.DataFrame:
     )
 
     # --- Recovery Rate for Expected Loss calculation ---
-    # Secured loans (car, home_improvement) have higher recovery rates
-    # Unsecured loans (medical, debt_consolidation) have lower recovery
     base_recovery = np.where(
         np.isin(loan_purpose, ['car', 'home_improvement']),
-        np.random.beta(8, 3, size=n),        # secured: recovery ~70-80%
-        np.random.beta(3, 5, size=n)          # unsecured: recovery ~30-40%
+        np.random.beta(8, 3, size=n),
+        np.random.beta(3, 5, size=n)
     )
     recovery_rate = np.clip(base_recovery, 0.05, 0.95).round(4)
 
@@ -104,46 +102,54 @@ def generate_borrower_features(n: int) -> pd.DataFrame:
         'origination_date': origination_date,
         'recovery_rate': recovery_rate,
     })
-    
 
 
 def generate_default_labels(df: pd.DataFrame) -> np.ndarray:
     """
     Generate default labels using a realistic log-odds model.
-
-    This mimics how logistic regression works internally:
-    1. Compute a score from weighted features
-    2. Convert score to probability using sigmoid function
-    3. Sample 0/1 from that probability
+    Stronger feature weights and more interaction terms for 0.85+ AUC.
     """
 
+    # Standardize key features for cleaner signal
+    credit_norm = (df['credit_score'] - df['credit_score'].mean()) / df['credit_score'].std()
+    income_norm = (np.log1p(df['income']) - np.log1p(df['income']).mean()) / np.log1p(df['income']).std()
+    dti_norm = (df['dti_ratio'] - df['dti_ratio'].mean()) / df['dti_ratio'].std()
+    loan_norm = (np.log1p(df['loan_amount']) - np.log1p(df['loan_amount']).mean()) / np.log1p(df['loan_amount']).std()
+    rate_norm = (df['interest_rate'] - df['interest_rate'].mean()) / df['interest_rate'].std()
+    emp_norm = (df['employment_length'] - df['employment_length'].mean()) / df['employment_length'].std()
+    hist_norm = (df['credit_history_length'] - df['credit_history_length'].mean()) / df['credit_history_length'].std()
+    delin_norm = (df['num_delinquencies'] - df['num_delinquencies'].mean()) / df['num_delinquencies'].std()
+
+    # Main effects — stronger weights on standardized features
     log_odds = (
-        -1.5
-        - 0.03 * (df['credit_score'] - 600) / 50
-        + 0.8 * (df['dti_ratio'] - 0.2) / 0.1
-        - 0.4 * (np.log(df['income']) - np.log(50000)) / 0.5
-        + 0.2 * (df['interest_rate'] - 12) / 5
-        + 0.3 * df['num_delinquencies']
-        - 0.2 * (df['employment_length'] - 5) / 3
-        + 0.3 * (df['loan_amount'] - 15000) / 10000
-        - 0.1 * (df['credit_history_length'] - 10) / 5
+        -1.8
+        - 0.70 * credit_norm         # credit score is the strongest protector
+        + 0.65 * dti_norm             # DTI is the strongest risk factor
+        - 0.50 * income_norm          # higher income protects
+        + 0.45 * loan_norm            # bigger loan = more risk
+        + 0.40 * rate_norm            # higher rate = more risk
+        + 0.40 * delin_norm           # past delinquencies matter a lot
+        - 0.30 * emp_norm             # job stability protects
+        - 0.20 * hist_norm            # longer credit history helps
     )
 
-    # Interaction effects — where real risk lives
-    # High DTI + low income = much worse than either alone
-    log_odds += 0.5 * df['dti_ratio'] * (50000 - df['income'].clip(upper=50000)) / 50000
+    # Interaction effects — these give gradient boosting an edge
+    # High DTI + low income = severe compounding risk
+    log_odds += 0.35 * dti_norm * (-income_norm).clip(lower=0)
 
-    # Large loan + low credit score = compounding risk
-    log_odds += 0.3 * (df['loan_amount'] / 50000) * (
-        (650 - df['credit_score'].clip(lower=300, upper=650)) / 350
-    )
+    # Big loan + bad credit = dangerous combination
+    log_odds += 0.30 * loan_norm.clip(lower=0) * (-credit_norm).clip(lower=0)
 
-    # Young + short credit history = unproven borrower
-    log_odds += 0.2 * (
-        (30 - df['age'].clip(lower=21, upper=30)) / 10
-    ) * (
-        (5 - df['credit_history_length'].clip(upper=5)) / 5
-    )
+    # High rate + high DTI = already struggling and paying more
+    log_odds += 0.25 * rate_norm.clip(lower=0) * dti_norm.clip(lower=0)
+
+    # Young + no credit history + big loan = unproven with high exposure
+    young_flag = ((30 - df['age'].clip(lower=21, upper=30)) / 10)
+    short_hist = ((5 - df['credit_history_length'].clip(upper=5)) / 5)
+    log_odds += 0.20 * young_flag * short_hist * loan_norm.clip(lower=0)
+
+    # Many delinquencies + high DTI = pattern of financial distress
+    log_odds += 0.20 * delin_norm.clip(lower=0) * dti_norm.clip(lower=0)
 
     # Categorical effects
     purpose_risk = df['loan_purpose'].map({
@@ -165,14 +171,14 @@ def generate_default_labels(df: pd.DataFrame) -> np.ndarray:
 
     log_odds = log_odds + purpose_risk + ownership_risk
 
-    # Add noise — real data is messy, not perfectly predictable
-    noise = np.random.normal(0, 0.5, size=len(df))
+    # Moderate noise — enough for realism, not so much that signal is drowned
+    noise = np.random.normal(0, 0.30, size=len(df))
     log_odds = log_odds + noise
 
-    # Sigmoid function: converts log-odds to probability between 0 and 1
+    # Sigmoid function
     probability_of_default = 1 / (1 + np.exp(-log_odds))
 
-    # Sample actual defaults from these probabilities
+    # Sample actual defaults
     default = np.random.binomial(1, probability_of_default)
 
     return default, probability_of_default
